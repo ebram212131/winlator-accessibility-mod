@@ -1,15 +1,23 @@
 /*
- * wine_a11y_sock.c — Linux AF_UNIX (.sock) supervisor for the wine-a11y
- * bridge agents (64-bit and 32-bit/WoW64).
+ * wine_a11y_sock.c — AF_UNIX supervisor for the wine-a11y bridge agents
+ * (64-bit and 32-bit/WoW64).
  *
- * THE SOCKET IS LINUX-SIDE ONLY. The Orca extension connects to this
- * AF_UNIX socket as the one and only socket peer; nothing inside any Wine
- * prefix ever touches it. The agents reach this supervisor the way the
- * proven v0.9 design did — over plain stdio pipes: the supervisor spawns
- * `wine <agent>.exe --stdio` itself (fork + pipe2 + dup2 + execvp), so the
- * agent's stdin carries requests and its stdout carries responses and
- * events. No AF_UNIX in ws2_32, no raw syscalls from a PE process, no
- * transport probing inside Wine, and NO WINDOWS SERVICE ANYWHERE.
+ * ANDROID ARCHITECTURE (v11.16+, mirrored after Orca / AT-SPI): the C
+ * supervisor IS THE SERVER. It binds the AF_UNIX filesystem socket itself
+ * (<containerRoot>/a11y-supervisor.sock), spawns the agents IMMEDIATELY
+ * after bind, and the Java app (AccessibilitySupervisor — the screen-reader
+ * side, like Orca) connects to that same socket as the one and only socket
+ * CLIENT. Android's public LocalSocket API cannot serve a filesystem-namespace
+ * listening socket, but it can connect to one — which is exactly why the
+ * server role belongs to this binary. Nothing inside any Wine prefix ever
+ * touches the socket.
+ *
+ * The agents reach this supervisor the way the proven v0.9 design did —
+ * over plain stdio pipes: the supervisor spawns `wine <agent>.exe --stdio`
+ * itself (fork + pipe2 + dup2 + execvp), so the agent's stdin carries
+ * requests and its stdout carries responses and events. No AF_UNIX in
+ * ws2_32, no raw syscalls from a PE process, no transport probing inside
+ * Wine, and NO WINDOWS SERVICE ANYWHERE.
  *
  * Race-free by construction (user requirement): there is exactly ONE
  * starter — this supervisor's spawn. Older versions registered the agent
@@ -557,13 +565,19 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "Usage: %s --sock <path> --wine <wine_bin>"
             " --agent <agent64.exe> [--agent32 <agent32.exe>] [--log <file>]\n"
-            "  The AF_UNIX socket is Linux-side only (the Orca extension is its\n"
-            "  only peer). The agents are spawned by this supervisor as stdio\n"
-            "  pipe children (`wine <agent> --stdio` — the v0.9 transport)\n"
-            "  IMMEDIATELY after the socket is bound — no service, no flag,\n"
-            "  nothing to wait for. listAgents is answered from the supervisor's\n"
-            "  own child table. Exits are events only: all children dead\n"
-            "  (wineserver shut the prefix down) or a signal.\n", prog);
+            "  SERVER mode (the Android default, how the app launches it):\n"
+            "  bind the AF_UNIX filesystem socket at <path>, spawn the agents\n"
+            "  as stdio pipe children (`wine <agent> --stdio` — the v0.9\n"
+            "  transport) IMMEDIATELY after bind — no service, no flag, nothing\n"
+            "  to wait for — then serve the Java client that connects. listAgents\n"
+            "  is answered from the supervisor's own child table. Exits are\n"
+            "  events only: all children dead (wineserver shut the prefix down)\n"
+            "  or a signal.\n"
+            "\n"
+            "  %s --connect <path> [same options]\n"
+            "  CLIENT mode (debugging only): wait event-driven — with no fixed\n"
+            "  timeout — for a server socket at <path>, connect, then serve it\n"
+            "  exactly like a client in server mode.\n", prog, prog);
 }
 
 /* fd 0/1/2 must be OPEN: a closed std fd (an Orca session, an e2e harness
@@ -664,22 +678,45 @@ int main(int argc, char **argv) {
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
         int connected = 0;
-        for (int attempt = 0; attempt < 300; attempt++) {
+        long long last_wait_log = 0;
+        /* Event-driven wait for the server socket — NO fixed timeout (user
+         * requirement): in --connect mode the Java client side may have
+         * asked us to connect before the server socket exists; the only
+         * exits are g_stop, success, or a permanent socket error.
+         * ENOENT/ECONNREFUSED simply mean "the server has not bound the
+         * socket yet" and are retried forever. */
+        while (!g_stop) {
             int r = connect(cfd, (struct sockaddr *)&addr, sizeof(addr));
             if (r == 0) { connected = 1; break; }
-            if (errno == EINPROGRESS) {
+            if (errno == EISCONN) { connected = 1; break; }
+            int err = errno;
+            if (errno == EINPROGRESS || errno == EALREADY) {
                 struct pollfd pfd = { .fd = cfd, .events = POLLOUT };
                 int pr = poll(&pfd, 1, 100);
-                if (pr > 0 && (pfd.revents & POLLOUT)) {
-                    int err = 0; socklen_t errlen = sizeof(err);
-                    if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &err, &errlen) == 0 && err == 0) {
+                if (pr > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                    int so = 0; socklen_t solen = sizeof(so);
+                    if (getsockopt(cfd, SOL_SOCKET, SO_ERROR, &so, &solen) == 0 && so == 0) {
                         connected = 1; break;
                     }
-                    if (err != ENOENT && err != ECONNREFUSED) break;
+                    err = so ? so : ECONNREFUSED;
+                } else {
+                    err = ECONNREFUSED; /* still pending — server not there yet */
                 }
-                continue;
             }
-            if (errno != ENOENT && errno != ECONNREFUSED) break;
+            /* After any failed connect() on a stream socket the fd state is
+             * unspecified (POSIX); rebuild the socket before retrying. */
+            close(cfd);
+            cfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (cfd < 0) { log_errno("socket"); perror("wine-a11y-sock: socket"); return 1; }
+            if (err != ENOENT && err != ECONNREFUSED && err != EAGAIN && err != EINTR) {
+                log_errno("connect"); perror("wine-a11y-sock: connect");
+                break;
+            }
+            long long now = now_ms();
+            if (now - last_wait_log >= 5000) {
+                log_line("waiting for server socket %s to appear...", sock_path);
+                last_wait_log = now;
+            }
             usleep(100000);
         }
         if (!connected) {

@@ -4,16 +4,48 @@ This directory contains the **Android port** of the
 [orca-wine-bridge](https://github.com/ebram212131/orca-wine-bridge)
 supervisor (`wine-a11y-sock`).
 
+## Architecture (v11.16+): C server, Java client
+
+Like Orca connecting to the accessibility bus, the socket roles are:
+
+```
+Wine apps (x86_64/x86, run via box64)
+  ↓ MSAA events
+wine-a11y-bridge.exe / wine-a11y-bridge32.exe (Windows PE agents)
+  ↓ JSON over stdio pipes (v0.9 transport, spawned by the C supervisor)
+wine-a11y-sock (ARM64 Android binary) — SERVER
+  • binds the AF_UNIX filesystem socket <containerRoot>/a11y-supervisor.sock
+  • spawns the agents IMMEDIATELY after bind (race-free: bridge.exe always
+    starts, before any client exists)
+  ↓ AF_UNIX (filesystem namespace) — one client
+AccessibilitySupervisor (Java) — CLIENT
+  • event-driven connect loop, NO fixed timeout (250 ms retry)
+  ↓ speak(text)
+PrismSpeechSink (auto: TalkBack if running, else Prism AndroidTextToSpeechBackend)
+```
+
+The server role belongs to the C binary because Android's public
+`android.net.LocalSocket` API can connect to a FILESYSTEM-namespace socket
+but cannot serve one (`LocalServerSocket(String)` binds the ABSTRACT
+namespace — no filesystem socket file is ever created). The old direction
+(Java binds, C uses `--connect`) was therefore unusable: the C binary
+waited for a filesystem socket that never existed, failed with
+`connect: No such file or directory`, and exited before ever spawning
+bridge.exe. That is exactly what the v11.15-and-earlier logs showed.
+
 ## What changed from the upstream Linux port
 
-The only source modification is in `wine_a11y_sock.c`: a `--connect <path>`
-mode was added. Instead of binding its own AF_UNIX server socket, the
-supervisor connects to an existing server socket (the Java
-`AccessibilitySupervisor`'s socket). The relay logic (agent stdout →
-socket, socket → agent stdin) is unchanged.
+`wine_a11y_sock.c` stays in SERVER mode (`--sock`) as upstream. Two local
+modifications:
 
-This modification is **local to this Android port** and is NOT pushed to
-the upstream `orca-wine-bridge` repo (that is the Linux port for Orca).
+1. `--connect <path>` mode exists for debugging: it waits EVENT-DRIVEN —
+   with no fixed timeout — for a server socket to appear, instead of the
+   old capped 30 s loop (300 × 100 ms). The app itself never uses it.
+2. Header/usage comments document the Android split (C server, Java client).
+
+The relay logic (agent stdout → socket, socket → agent stdin) is unchanged.
+These modifications are **local to this Android port** and are NOT pushed
+to the upstream `orca-wine-bridge` repo (that is the Linux port for Orca).
 
 ## Building
 
@@ -31,7 +63,8 @@ not an ELF). The runner script (`wine-a11y-runner.sh`) sets
 
 ## Files
 
-- `wine_a11y_sock.c` — the supervisor (with `--connect` mode patch)
+- `wine_a11y_sock.c` — the supervisor (C server; `--connect` kept for
+  debugging only)
 - `bridge.h` — bridge header (upstream, unmodified)
 - `bridge_ipc.h` — IPC contract header (upstream, unmodified)
 

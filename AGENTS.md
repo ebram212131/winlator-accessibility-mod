@@ -56,26 +56,46 @@ Wine apps (x86_64/x86, run via box64)
   ↓ MSAA/UIA events
 wine-a11y-bridge.exe / wine-a11y-bridge32.exe (Windows PE agents)
   ↓ JSON over stdio
-wine-a11y-sock (ARM64 Android binary, built with NDK, --connect mode)
-  ↓ AF_UNIX socket
-AccessibilitySupervisor (Java, binds the socket, reads JSON lines)
+wine-a11y-sock (ARM64 Android binary, built with NDK, SERVER mode)
+  ↓ AF_UNIX filesystem socket — Java connects as the client
+AccessibilitySupervisor (Java, CLIENT — event-driven retry, no fixed timeout)
   ↓ speak(text)
 PrismSpeechSink (auto: TalkBack if running, else Prism AndroidTextToSpeechBackend)
 ```
 
+Since v11.16 the socket direction is **C server, Java client** (mirrors
+Orca connecting to the a11y bus): `wine-a11y-sock` binds
+`<containerRoot>/a11y-supervisor.sock` itself and spawns the agents
+immediately after bind; the Java `AccessibilitySupervisor` connects with
+`LocalSocketAddress(..., Namespace.FILESYSTEM)` and retries every 250 ms
+until the socket appears. Do NOT go back to Java-side
+`LocalServerSocket(String)` — it binds the ABSTRACT namespace, never
+creates the filesystem socket file, and the bridge then dies with
+"connect: No such file or directory" before ever starting bridge.exe
+(the v11.15 regression).
+
 ### Key files
 
+- `winebridge/wine_a11y_sock.c`
+  — the C supervisor. SERVER mode (`--sock <path>`): binds the AF_UNIX
+  filesystem socket, spawns the agents over stdio pipes immediately after
+  bind, routes client requests to agent stdins and agent events to the
+  client. A `--connect` mode (event-driven wait, no fixed timeout) exists
+  for debugging only.
 - `app/app/src/main/java/com/winlator/accessibility/AccessibilitySupervisor.java`
-  — Java socket server. Binds `a11y-supervisor.sock` inside the container
-  root. Reads JSON events from wine-a11y-sock, speaks them via PrismSpeechSink.
+  — Java socket CLIENT. Waits event-driven for the C server's socket at
+  `<containerRoot>/a11y-supervisor.sock` (FILESYSTEM namespace), reads
+  JSON events, speaks them via PrismSpeechSink, auto-reconnects when the
+  container restarts.
 - `app/app/src/main/java/com/winlator/accessibility/PrismSpeechSink.java`
   — Auto-selects backend: TalkBack (via `View.announceForAccessibility`) if a
   screen reader is running, else Prism's `AndroidTextToSpeechBackend`. Posts
   to the UI thread via `View.post()` since speak() can be called from the
-  supervisor's accept thread.
+  supervisor's reader thread.
 - `app/app/src/main/java/com/winlator/xenvironment/components/GuestProgramLauncherComponent.java`
-  — Launches `wine-a11y-sock` as a background process with `--connect`,
-  `--wine`, `--agent`, `--agent32` args when accessibility is enabled.
+  — Launches `wine-a11y-sock` as a background process with `--sock`
+  (SERVER mode), `--wine`, `--agent`, `--agent32` args when accessibility
+  is enabled.
   Writes a `wine-a11y-runner.sh` wrapper script (box64 wine "$@") because
   `wine-a11y-sock` uses `execvp()` which doesn't do shell expansion.
 - `app/app/src/main/assets/rootfs_patches.tzst` — Contains the wine-a11y-sock
@@ -85,8 +105,10 @@ PrismSpeechSink (auto: TalkBack if running, else Prism AndroidTextToSpeechBacken
 
 Built from [ebram212131/orca-wine-bridge](https://github.com/ebram212131/orca-wine-bridge)
 using mingw-w64 (x86_64 + i686). The `wine-a11y-sock` supervisor is rebuilt
-for Android ARM64 with the NDK, with a local `--connect` mode patch (connect
-to an existing server socket instead of binding one). **Do not push local
+for Android ARM64 with the NDK; since v11.16 it runs in its upstream SERVER
+mode (`--sock`) and the Java app connects to it as the client. A local
+`--connect` mode patch remains for debugging only (event-driven wait, no
+fixed timeout). **Do not push local
 modifications to the orca-wine-bridge repo** — that is the Linux port. Build
 locally, ship the binaries in rootfs_patches.tzst.
 
