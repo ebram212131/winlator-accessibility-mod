@@ -664,7 +664,7 @@ int main(int argc, char **argv) {
         addr.sun_family = AF_UNIX;
         snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
         int connected = 0;
-        for (int attempt = 0; attempt < 50; attempt++) {
+        for (int attempt = 0; attempt < 300; attempt++) {
             int r = connect(cfd, (struct sockaddr *)&addr, sizeof(addr));
             if (r == 0) { connected = 1; break; }
             if (errno == EINPROGRESS) {
