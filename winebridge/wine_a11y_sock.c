@@ -37,12 +37,12 @@
  *      extension's reader blocks on a kernel event and connects right
  *      after.
  *
- *   2. Exits are real events only: all children died (wineserver shut the
- *      prefix down — the agents' own prefix-idle watcher fires when the
- *      last game is gone and closes the prefix) or SIGTERM/SIGINT. A
- *      client connecting or leaving never ends it: Orca may reconnect or
- *      probe, and the extension explicitly terminates the supervisor it
- *      owns when it replaces an outdated bridge.
+ *   2. Exits are real events only: SIGTERM/SIGINT (the Android host sends
+ *      SIGTERM so the agents are cleaned up — no orphans). A client
+ *      connecting or leaving never ends it, and an agent dying never ends
+ *      it either: the v11.19 keeper loop RESPAWNS dead agents in place
+ *      (rate-limited; a slot whose agent keeps dying reports AGENTS_FAILED
+ *      loudly to the host instead of failing silently).
  *
  * Routing: requests from the client fan out to every live child's stdin;
  * responses come back by request id (the client is strictly sequential),
@@ -77,6 +77,19 @@
 #define LINEBUF_SZ 32768
 #define NULL_HOLD_MS 600
 
+/* Keeper loop (v11.19, user requirement "حلقه نگهدارنده"): a dead agent is
+ * RESPAWNED instead of shrinking the bridge — an accessibility session must
+ * not quietly lose the bridge because one agent crashed or the X server
+ * connection blipped. These constants RATE-LIMIT the respawn loop (they are
+ * NOT startup waits): an incarnation that dies younger than
+ * RESPAWN_FAST_LIVE_MS counts as a fast death; after RESPAWN_MAX_FAST
+ * consecutive fast deaths the slot is exhausted and AGENTS_FAILED is
+ * reported LOUDLY to the host (dialog + TTS on the Java side) — never a
+ * silent session without accessibility. */
+#define RESPAWN_DELAY_MS 1500
+#define RESPAWN_FAST_LIVE_MS 10000
+#define RESPAWN_MAX_FAST 5
+
 static volatile sig_atomic_t g_stop = 0;
 static FILE *g_log = NULL;
 static int g_log_fd = -1;
@@ -103,6 +116,9 @@ static void log_line(const char *fmt, ...) {
 static void log_errno(const char *what) {
     log_line("%s failed: %s", what, strerror(errno));
 }
+
+static void emit_agents_failed(int bitness);
+static void forward_to_client(const char *line);
 
 static void on_signal(int sig) {
     (void)sig;
@@ -236,6 +252,13 @@ typedef struct {
     int alive;
     int bitness;   /* 64 or 32 — fixed at spawn, reported by listAgents */
     LineBuf out;
+    /* v11.19 keeper-loop bookkeeping (one slot per agent, respawned in
+     * place): */
+    char exe[2048];        /* this slot's agent path (fixed at slot init) */
+    long long spawned_ms;  /* when the current incarnation started */
+    int fast_deaths;       /* consecutive deaths younger than RESPAWN_FAST_LIVE_MS */
+    int exhausted;         /* respawn budget spent — no more respawns here */
+    long long respawn_at;  /* earliest respawn time, 0 = not scheduled */
 } Child;
 
 static Child g_children[MAX_CHILDREN];
@@ -260,12 +283,16 @@ static void move_off_std(int *fd) {
     }
 }
 
-static void spawn_child(const char *agent_exe, int bitness) {
+/* Launch one agent incarnation into its (already initialized) slot.
+ * Returns 1 when the fork succeeded — the child may still fail to exec
+ * (missing wine, broken prefix); reap + the keeper loop handle that. Returns
+ * 0 only when the fork/pipe machinery itself failed. */
+static int spawn_slot(Child *c) {
     int to_wine[2], from_wine[2];
     if (pipe2(to_wine, O_CLOEXEC) < 0 || pipe2(from_wine, O_CLOEXEC) < 0) {
         log_errno("pipe2");
         perror("wine-a11y-sock: pipe2");
-        return;
+        return 0;
     }
     move_off_std(&to_wine[0]);
     move_off_std(&to_wine[1]);
@@ -274,14 +301,14 @@ static void spawn_child(const char *agent_exe, int bitness) {
     /* Log the spawn from the PARENT, BEFORE the fork: a post-fork child
      * write races with the parent's next lines and the caller's log reads
      * (and with execvp), so it could land late or never. */
-    log_line("spawn wine=%s agent=%s (%d-bit)", g_wine_bin, agent_exe, bitness);
+    log_line("spawn wine=%s agent=%s (%d-bit)", g_wine_bin, c->exe, c->bitness);
     pid_t child = fork();
     if (child < 0) {
         log_errno("fork");
         perror("wine-a11y-sock: fork");
         close(to_wine[0]); close(to_wine[1]);
         close(from_wine[0]); close(from_wine[1]);
-        return;
+        return 0;
     }
     if (child == 0) {
         dup2(to_wine[0], STDIN_FILENO);
@@ -303,7 +330,7 @@ static void spawn_child(const char *agent_exe, int bitness) {
         close(from_wine[1]);
         char *const child_argv[] = {
             (char *)g_wine_bin,
-            (char *)agent_exe,
+            (char *)c->exe,
             (char *)"--stdio",
             NULL,
         };
@@ -317,14 +344,14 @@ static void spawn_child(const char *agent_exe, int bitness) {
     close(to_wine[0]);
     close(from_wine[1]);
 
-    log_line("child pid=%d wine=%s agent=%s (%d-bit)", (int)child, g_wine_bin, agent_exe, bitness);
-    Child *c = &g_children[g_nchildren++];
+    log_line("child pid=%d wine=%s agent=%s (%d-bit)", (int)child, g_wine_bin, c->exe, c->bitness);
     c->pid = child;
     c->in_fd = to_wine[1];
     c->out_fd = from_wine[0];
     c->alive = 1;
-    c->bitness = bitness;
+    c->spawned_ms = now_ms();
     c->out.len = 0;
+    c->respawn_at = 0;
     set_nonblock(c->in_fd);
     set_nonblock(c->out_fd);
     /* The supervisor's first words over the child's stdin — the hello that
@@ -335,16 +362,54 @@ static void spawn_child(const char *agent_exe, int bitness) {
      * leftover and double-click from ever running (and what lets the agent
      * accept this spawn even when a wine build maps the spawn pipes to an
      * exotic handle type — the "stdin type=2" release blocker). */
-    if (dprintf(c->in_fd, "{\"cmd\":\"hello\",\"bitness\":%d}\n", bitness) < 0) {
+    if (dprintf(c->in_fd, "{\"cmd\":\"hello\",\"bitness\":%d}\n", c->bitness) < 0) {
         log_errno("hello write");
     }
+    return 1;
 }
 
-static void child_dead(Child *c) {
+/* A slot's agent incarnation ended. Close the pipe ends, then decide — by
+ * the keeper loop's rate limit — whether a respawn is scheduled or the
+ * respawn budget is spent (loud AGENTS_FAILED to the host). Either way the
+ * SUPERVISOR STAYS UP: a dead agent must never end the a11y session
+ * silently, and a client link outage must never kill the bridge. */
+static void slot_death(Child *c) {
     if (!c->alive) return;
     c->alive = 0;
     if (c->in_fd >= 0) { close(c->in_fd); c->in_fd = -1; }
     if (c->out_fd >= 0) { close(c->out_fd); c->out_fd = -1; }
+    long long age = now_ms() - c->spawned_ms;
+    if (age >= RESPAWN_FAST_LIVE_MS) {
+        c->fast_deaths = 0; /* it lived — give the slot a fresh budget */
+    } else {
+        c->fast_deaths++;
+    }
+    if (c->fast_deaths >= RESPAWN_MAX_FAST) {
+        c->exhausted = 1;
+        c->respawn_at = 0;
+        log_line("agent slot bitness=%d keeps dying (age=%lldms, %d fast deaths in a row) — respawn EXHAUSTED",
+                 c->bitness, age, c->fast_deaths);
+        emit_agents_failed(c->bitness);
+    } else {
+        c->respawn_at = now_ms() + RESPAWN_DELAY_MS;
+        log_line("agent slot bitness=%d died (age=%lldms) — respawn scheduled in %dms",
+                 c->bitness, age, RESPAWN_DELAY_MS);
+    }
+}
+
+/* Loud mid-session failure: an agent keeps dying and the keeper loop gave
+ * up on it. Announced on STDOUT (the Java watcher shows the failure dialog
+ * and restarts the supervisor while its relaunch budget allows) AND as an
+ * event line to the connected client (spoken immediately by the Java
+ * side) — the user who ticked the a11y switch must never be left guessing. */
+static void emit_agents_failed(int bitness) {
+    ssize_t n = write(STDOUT_FILENO, "AGENTS_FAILED\n", 14);
+    (void)n;
+    log_line("AGENTS_FAILED bitness=%d (keeper loop exhausted)", bitness);
+    char buf[128];
+    snprintf(buf, sizeof(buf),
+             "{\"type\":\"event\",\"event\":\"agentsFailed\",\"bitness\":%d}", bitness);
+    forward_to_client(buf);
 }
 
 static void reap_children(void) {
@@ -358,7 +423,7 @@ static void reap_children(void) {
             } else if (WIFSIGNALED(st)) {
                 log_line("child pid=%d killed by signal %d", (int)c->pid, WTERMSIG(st));
             }
-            child_dead(c);
+            slot_death(c);
         }
     }
 }
@@ -392,7 +457,7 @@ static void kill_children(void) {
             waitpid(c->pid, NULL, 0);
             c->pid = -1;
         }
-        child_dead(c);
+        slot_death(c);
     }
 }
 
@@ -504,7 +569,7 @@ static void fanout_to_children(const char *line) {
         Child *c = &g_children[i];
         if (!c->alive || c->in_fd < 0) continue;
         if (write_all_nonblock(c->in_fd, line, len) < 0) {
-            child_dead(c);
+            slot_death(c);
             continue;
         }
         write_all_nonblock(c->in_fd, "\n", 1);
@@ -521,6 +586,16 @@ static void on_client_line(const char *line, void *ctx) {
     g_answered = 0;
     if (is_cmd(line, "listAgents")) {
         answer_list_agents(id);
+        return;
+    }
+    if (is_cmd(line, "ping")) {
+        /* v11.19 keepalive: answered BY THE SUPERVISOR, never fanned out to
+         * the agents — the Java client measures link liveness with it and
+         * rebuilds the link (event-driven reconnect) when pongs stop. */
+        char pong[64];
+        snprintf(pong, sizeof(pong), "{\"id\":%ld,\"ok\":true,\"pong\":true}", id);
+        forward_to_client(pong);
+        g_answered = 1;
         return;
     }
     fanout_to_children(line);
@@ -747,11 +822,41 @@ int main(int argc, char **argv) {
      * construction: the extension launched this supervisor on prefix focus
      * (BEFORE the game's UIA clients exist), so the agents are up before
      * the game, every single time. No service, no flag, nothing to wait
-     * for; READY tells the extension's event-driven reader to connect. */
+     * for; READY tells the extension's event-driven reader to connect.
+     * v11.19: each agent gets a PERMANENT SLOT — when an incarnation dies
+     * the keeper loop respawns it (rate-limited) instead of letting the
+     * bridge shrink. */
     log_line("spawning agents over stdio pipes (no service anywhere)");
-    if (g_agent_exe[0] != 0) spawn_child(g_agent_exe, 64);
-    if (g_agent32_exe[0] != 0) spawn_child(g_agent32_exe, 32);
-    if (g_nchildren == 0 || !any_child_alive()) {
+    int nslots = 0;
+    if (g_agent_exe[0] != 0) {
+        Child *c = &g_children[nslots];
+        memset(c, 0, sizeof(*c));
+        snprintf(c->exe, sizeof(c->exe), "%s", g_agent_exe);
+        c->bitness = 64;
+        c->in_fd = -1;
+        c->out_fd = -1;
+        nslots++;
+    }
+    if (g_agent32_exe[0] != 0) {
+        Child *c = &g_children[nslots];
+        memset(c, 0, sizeof(*c));
+        snprintf(c->exe, sizeof(c->exe), "%s", g_agent32_exe);
+        c->bitness = 32;
+        c->in_fd = -1;
+        c->out_fd = -1;
+        nslots++;
+    }
+    g_nchildren = nslots;
+    int started = 0;
+    for (int i = 0; i < g_nchildren; i++) {
+        if (spawn_slot(&g_children[i])) {
+            started++;
+        } else {
+            /* fork/pipe machinery failed — the keeper loop retries it */
+            g_children[i].respawn_at = now_ms() + RESPAWN_DELAY_MS;
+        }
+    }
+    if (nslots == 0 || started == 0) {
         log_line("no agent could be spawned; exiting");
         fprintf(stderr, "wine-a11y-sock: no agent could be spawned\n");
         close(listen_fd);
@@ -848,28 +953,39 @@ int main(int argc, char **argv) {
                 if (n > 0) {
                     if (linebuf_feed(&c->out, buf, (size_t)n, child_line_sink, c) < 0) {
                         log_line("child pid=%d produced an absurd line; dropping", (int)c->pid);
-                        child_dead(c);
+                        slot_death(c);
                     }
                 } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                     log_line("child pid=%d stdout closed", (int)c->pid);
-                    child_dead(c);
+                    slot_death(c);
                 }
             }
         }
 
         reap_children();
 
-        /* Lifetime rules (all event-driven — there is deliberately no
-         * grace timeout): all children dead means the prefix is closing
-         * (wineserver shut it down, or the agents' own prefix-idle watcher
-         * fired after the last game went away). A client connecting or
-         * leaving NEVER ends the supervisor: Orca may reconnect or probe,
-         * and the extension terminates the supervisor it owns explicitly
-         * when it replaces an outdated bridge. */
-        if (!any_child_alive()) {
-            log_line("all agents gone; nothing left to supervise — exiting");
-            break;
+        /* v11.19 keeper loop: bring dead agent slots back to life. A respawn
+         * fires when its scheduled time has passed (slot_death schedules it
+         * RESPAWN_DELAY_MS after the death) — the poll timeout above keeps
+         * the check event-driven and cheap. Exhausted slots stay parked. */
+        for (int i = 0; i < g_nchildren; i++) {
+            Child *c = &g_children[i];
+            if (c->alive || c->exhausted || c->respawn_at == 0) continue;
+            if (now_ms() >= c->respawn_at) {
+                log_line("keeper: respawning agent bitness=%d (agent=%s)", c->bitness, c->exe);
+                if (!spawn_slot(c)) {
+                    c->respawn_at = now_ms() + RESPAWN_DELAY_MS;
+                }
+            }
         }
+
+        /* Lifetime rules (v11.19): the supervisor exits ONLY on
+         * SIGTERM/SIGINT (the Java host sends SIGTERM on session teardown so
+         * the agents are cleaned up too — no orphans, no stale socket).
+         * Agent deaths never end it (the keeper loop respawns them, rate
+         * limited, and reports AGENTS_FAILED loudly when a slot's budget is
+         * spent), and a client connecting or leaving NEVER ends it either:
+         * the Java client may reconnect or probe at any time. */
     }
 
     if (g_client_fd >= 0) close(g_client_fd);

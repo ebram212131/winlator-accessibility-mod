@@ -85,6 +85,38 @@ fixed timeout: it ends on the READY line or on supervisor process exit
 watcher thread also tees every supervisor stdout/stderr line into the
 a11y log prefixed with `[sock] `.
 
+Since v11.19 every layer has a KEEPER LOOP (user requirement: "حلقه نگهدارنده
+— the a11y link must not sit half-dead or die quietly"):
+
+- **Link keepalive (C + Java)**: the Java client sends
+  `{"id":N,"cmd":"ping"}` every 5 s; the C supervisor answers
+  `{"id":N,"ok":true,"pong":true}` ITSELF (never fanned out to the agents).
+  No pong for 15 s (or a failed ping write) → the client closes the link and
+  the event-driven connect loop rebuilds it. These are link-liveness
+  budgets, NOT startup timeouts — the connect loop still retries forever.
+- **Agent keeper loop (C)**: each agent owns a permanent slot. A dead
+  incarnation is respawned in place after 1.5 s. An incarnation that dies
+  younger than 10 s counts as a fast death; after 5 consecutive fast deaths
+  the slot is exhausted and `AGENTS_FAILED` is printed on stdout AND sent to
+  the client as an `agentsFailed` event (spoken + dialog). The supervisor
+  exits ONLY on SIGTERM/SIGINT — agent deaths and client connect/disconnect
+  cycles never end it.
+- **Supervisor keeper loop (Java)**: an UNEXPECTED supervisor exit
+  mid-session (crash/OOM/stray SIGKILL — the `exitCode=137` the user hit) is
+  repaired by relaunching `wine-a11y-sock` (max 3 per session, stale socket
+  file deleted first); the final failure goes through
+  `notifyLaunchFailure` (dialog + TTS), never a silent no-a11y session.
+- **Graceful teardown**: `GuestProgramLauncherComponent.stop()` now sends
+  SIGTERM (`Process.destroy()`) and waits up to 4 s before SIGKILL, so the C
+  cleanup runs — agents are killed, socket + lock unlinked, no orphans.
+- **Session-restart safety**: the pid/gate fields in
+  `GuestProgramLauncherComponent` are per-instance again (they were `static`
+  — a superseded activity's `stop()` then killed the NEXT session's
+  supervisor and guest through the shared statics, the connect/drop restart
+  loop), and `AccessibilitySupervisor.start/stop` take an owner token so an
+  old activity can neither stop the new session's client nor leave two
+  connect loops fighting over the singleton.
+
 Since v11.18 the a11y binaries SELF-HEAL and failures are LOUD:
 
 - `GuestProgramLauncherComponent.launchA11ySupervisor()` checks
