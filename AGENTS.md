@@ -74,6 +74,17 @@ creates the filesystem socket file, and the bridge then dies with
 "connect: No such file or directory" before ever starting bridge.exe
 (the v11.15 regression).
 
+Since v11.17 the guest program launch is GATED on the a11y stack being
+up ("socket first, then the program"): `GuestProgramLauncherComponent`
+spawns `wine-a11y-sock` first and then waits for the C server's `READY`
+line on its stdout — emitted only AFTER the filesystem socket is bound
+and the Wine agents have been fork+execvp'd — before `ProcessHelper.exec`
+starts the desktop or the selected file. The wait is event-driven with NO
+fixed timeout: it ends on the READY line or on supervisor process exit
+(in which case the program still starts, just without a11y). The stdout
+watcher thread also tees every supervisor stdout/stderr line into the
+a11y log prefixed with `[sock] `.
+
 ### Key files
 
 - `winebridge/wine_a11y_sock.c`
