@@ -85,6 +85,26 @@ fixed timeout: it ends on the READY line or on supervisor process exit
 watcher thread also tees every supervisor stdout/stderr line into the
 a11y log prefixed with `[sock] `.
 
+Since v11.18 the a11y binaries SELF-HEAL and failures are LOUD:
+
+- `GuestProgramLauncherComponent.launchA11ySupervisor()` checks
+  `wine-a11y-sock` / `wine-a11y-bridge.exe` / `wine-a11y-bridge32.exe`
+  before exec; if any is missing it extracts just the `wine-a11y-*` entries
+  from `assets/rootfs_patches.tzst` into the rootfs (covers containers
+  restored from a backup, or launches where `applyGeneralPatches()` was
+  skipped or failed). If the files are STILL missing it does not exec a
+  nonexistent binary — it reports the failure loudly and releases the gate.
+- Every a11y launch failure (missing binaries, supervisor exited before
+  READY) goes through
+  `AccessibilitySupervisor.notifyLaunchFailure(reason, spokenText)`:
+  the host activity (`XServerDisplayActivity.showA11yFailureDialog`) shows
+  a bilingual EN+FA dialog and the spoken announcement is queued until
+  `PrismSpeechSink` is ready (Prism init runs in a background thread and
+  can finish after the failure). The user who ticked the accessibility
+  switch must NEVER get a silent session without accessibility.
+- Do not "optimize" the self-heal away: `applyGeneralPatches()` only runs
+  on app/rootfs version changes, so restored/imported containers skip it.
+
 ### Key files
 
 - `winebridge/wine_a11y_sock.c`
